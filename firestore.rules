@@ -364,8 +364,8 @@ service cloud.firestore {
           allow write: if isComptaAccountingWriter(orgId, comptaId) || isComptaRentalManager(orgId, comptaId);
         }
 
-        // Justificatifs : un uploader crée et relit uniquement ses propres envois ;
-        // un lecteur lit uniquement ; un vérificateur peut lier une pièce ; un caissier/admin gère tout.
+        // Justificatifs : un uploader/vérificateur/responsable_location crée ses propres envois ;
+        // un lecteur lit uniquement ; un vérificateur peut aussi lier une pièce ; un caissier/admin gère tout.
         match /receipts/{receiptId} {
           allow read: if canReadCompta(orgId, comptaId)
             || ((isComptaUploader(orgId, comptaId) || isComptaRentalManager(orgId, comptaId))
@@ -373,7 +373,7 @@ service cloud.firestore {
               && resource.data.get('submittedByUid', '') == request.auth.uid)
             || (resource == null && isOrgCaissier(orgId));
           allow create: if isComptaAccountingWriter(orgId, comptaId)
-            || ((isComptaUploader(orgId, comptaId) || isComptaRentalManager(orgId, comptaId)) && isValidUploaderReceipt())
+            || ((isComptaUploader(orgId, comptaId) || isComptaRentalManager(orgId, comptaId) || isComptaVerificateur(orgId, comptaId)) && isValidUploaderReceipt())
             || (isOrgCaissier(orgId) && (
               request.resource.data.get('submittedByUid', '') == request.auth.uid
               || 'transferRequest' in request.resource.data

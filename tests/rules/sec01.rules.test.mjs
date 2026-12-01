@@ -496,11 +496,14 @@ describe('[SEC-01] firestore.rules — rôle uploader', () => {
       await assertFails(db.doc(`organizations/${ORG}/comptabilites/c-new`).set({ name: 'No' }));
     });
 
-    it("moindre privilège : verificateur peut proposer/commenter/lier mais ne peut pas altérer montants, dates, comptes ou membres", async () => {
+    it("moindre privilège : verificateur peut proposer/commenter/lier et déposer ses propres justificatifs, mais ne peut pas altérer montants, dates, comptes ou membres", async () => {
       const db = dbOf('verif1');
       await assertSucceeds(db.doc(`${C1}/transactions/t1`).update({ status: 'PROPOSED', accountId: 'a1' }));
       await assertSucceeds(db.doc(`${C1}/receipts/r-cais1`).update({ linkedTransactionId: 't1' }));
+      await assertSucceeds(db.doc(`${C1}/receipts/r-verif1`).set(newReceipt('verif1')));
 
+      await assertFails(db.doc(`${C1}/receipts/r-verif-forged`).set(newReceipt('cais1')));
+      await assertFails(db.doc(`${C1}/receipts/r-verif-reimb`).set(newReceipt('verif1', { reimbursementStatus: 'REIMBURSED' })));
       await assertFails(db.doc(`${C1}/transactions/t-new`).set({ amount: 5 }));
       await assertFails(db.doc(`${C1}/transactions/t1`).update({ amount: 123 }));
       await assertFails(db.doc(`${C1}/transactions/t1`).update({ date: '2020-01-01' }));
@@ -706,20 +709,23 @@ describe('[SEC-03] storage.rules — isolation inter-comptabilités et rôles', 
   const put = (uid, p, size, contentType, claims) =>
     storageOf(uid, claims).ref(p).put(bytes(size), contentType === undefined ? undefined : { contentType });
 
-  it('POSITIF : responsable_location, orgadmin et superAdmin accèdent conformément à leur rôle', async () => {
+  it('POSITIF : responsable_location, verificateur, membre e-mail vérifié, orgadmin et superAdmin accèdent conformément à leur rôle', async () => {
     await assertSucceeds(put('loc1', 'receipts/o1/c1/loc.webp', 512, 'image/webp'));
+    await assertSucceeds(put('verif1', 'receipts/o1/c1/verif.jpg', 100, 'image/jpeg'));
+    await assertFails(storageOf('verif1').ref('receipts/o1/c1/verif.jpg').delete());
+    await assertSucceeds(put('leg1', 'receipts/o1/c1/legacy-email.jpg', 100, 'image/jpeg', { email: 'Legacy@X.ch', email_verified: true }));
     await assertSucceeds(put('orgadmin', 'receipts/o1/c2/admin.png', 512, 'image/png'));
     await assertSucceeds(put('sa-user', 'receipts/o1/c2/sa.pdf', 512, 'application/pdf', { superAdmin: true }));
     await assertSucceeds(storageOf('orgadmin').ref('receipts/o1/c2/admin.png').delete());
   });
 
-  it('NÉGATIF & LIMITES : isolation c1/c2, refus viewer/verificateur/pending/rejected en écriture', async () => {
+  it('NÉGATIF & LIMITES : isolation c1/c2, refus viewer/pending/rejected en écriture', async () => {
     await assertFails(put('upl1', 'receipts/o1/c2/cross.jpg', 100, 'image/jpeg'));
     await assertFails(put('viewer1', 'receipts/o1/c1/viewer.jpg', 100, 'image/jpeg'));
-    await assertFails(put('verif1', 'receipts/o1/c1/verif.jpg', 100, 'image/jpeg'));
     await assertFails(put('pending1', 'receipts/o1/c1/pending.jpg', 100, 'image/jpeg'));
     await assertFails(put('rejected1', 'receipts/o1/c1/rejected.jpg', 100, 'image/jpeg'));
     await assertFails(put('norole1', 'receipts/o1/c1/norole.jpg', 100, 'image/jpeg'));
+    await assertFails(put('leg1', 'receipts/o1/c1/legacy-unverified.jpg', 100, 'image/jpeg', { email: 'legacy@x.ch', email_verified: false }));
 
     await put('cais1', 'receipts/o1/c1/locked.jpg', 100, 'image/jpeg');
     await assertFails(storageOf('upl1').ref('receipts/o1/c2/cross_read.jpg').getDownloadURL());

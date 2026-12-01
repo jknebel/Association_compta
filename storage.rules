@@ -45,7 +45,7 @@ service firebase.storage {
     }
 
     function comptaAccessOf(docData) {
-      return docData.get('comptaAccess', {});
+      return docData.get('comptaAccess', {}) is map ? docData.get('comptaAccess', {}) : {};
     }
 
     function hasOrgComptaOrAdminRole(data, comptaId, roles) {
@@ -63,6 +63,10 @@ service firebase.storage {
         firestore.exists(orgMemberPath(orgId, request.auth.uid))
         && hasOrgComptaOrAdminRole(firestore.get(orgMemberPath(orgId, request.auth.uid)).data, comptaId, roles)
       ) || (
+        authEmail() != ''
+        && firestore.exists(orgMemberPath(orgId, authEmail()))
+        && hasOrgComptaOrAdminRole(firestore.get(orgMemberPath(orgId, authEmail())).data, comptaId, roles)
+      ) || (
         firestore.exists(comptaMemberPath(orgId, comptaId, request.auth.uid))
         && normRole(firestore.get(comptaMemberPath(orgId, comptaId, request.auth.uid)).data.get('role', '')) in roles
       );
@@ -77,7 +81,7 @@ service firebase.storage {
 
     function canCreateComptaReceipt(orgId, comptaId) {
       return hasComptaAccessOrOrgAdmin(orgId, comptaId, [
-        'caissier', 'comptable', 'admin',
+        'caissier', 'comptable', 'admin', 'verificateur',
         'uploader', 'responsable_location', 'location', 'locations'
       ]);
     }
