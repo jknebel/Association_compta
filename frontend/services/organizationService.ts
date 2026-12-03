@@ -734,12 +734,16 @@ export const generateInviteLink = async (orgId: string, forceNew = false): Promi
     }
 
     if (!forceNew && existingCode) {
-        await setDoc(privateRef, { inviteCode: existingCode, updatedAt: Date.now() }, { merge: true });
-        await setDoc(doc(db, 'inviteCodes', existingCode), {
-            orgId,
-            orgName: org?.name || orgId,
-            updatedAt: Date.now()
-        }, { merge: true });
+        try {
+            await setDoc(privateRef, { inviteCode: existingCode, updatedAt: Date.now() }, { merge: true });
+            await setDoc(doc(db, 'inviteCodes', existingCode), {
+                orgId,
+                orgName: org?.name || orgId,
+                updatedAt: Date.now()
+            }, { merge: true });
+        } catch {
+            // Un caissier non-admin peut lire le code existant sans réécrire private/invite ni inviteCodes
+        }
         return existingCode;
     }
 
@@ -1133,6 +1137,22 @@ export const setMemberComptaAccess = async (
     }
 };
 
+export const listComptaMembers = async (
+    orgId: string,
+    comptaId: string
+): Promise<Array<{ uid: string; email?: string; role: ComptaRole }>> => {
+    const db = getDb();
+    const snap = await getDocs(collection(db, 'organizations', orgId, 'comptabilites', comptaId, 'members'));
+    return snap.docs.map(d => {
+        const data = d.data();
+        return {
+            uid: typeof data.uid === 'string' && data.uid ? data.uid : d.id,
+            email: typeof data.email === 'string' ? data.email.trim().toLowerCase() : undefined,
+            role: (typeof data.role === 'string' ? data.role.trim().toLowerCase() : ComptaRole.COMPTABLE) as ComptaRole,
+        };
+    });
+};
+
 export const setSingleComptaMemberAccess = async (
     orgId: string,
     comptaId: string,
@@ -1154,56 +1174,29 @@ export const setSingleComptaMemberAccess = async (
                 existingUid = usersSnap.docs[0].id;
             }
         } catch {
-            // Ignorer si la lecture /users est restreinte
+            // Ignorer si la lecture /users est restreinte (caissier non-admin)
         }
     }
 
-    const memberDocId = existingUid || normalizedEmail;
-    const memberRef = doc(db, 'organizations', orgId, 'members', memberDocId);
-    const existingMemberSnap = await getDoc(memberRef);
-
-    let currentComptaAccess: Record<string, ComptaRole> = {};
-    let existingOrgRole: OrgRole = OrgRole.MEMBER;
-    let existingDisplayName = displayName || normalizedEmail.split('@')[0];
-
-    if (existingMemberSnap.exists()) {
-        const data = existingMemberSnap.data();
-        currentComptaAccess = { ...(data.comptaAccess || {}) };
-        existingOrgRole = data.role || OrgRole.MEMBER;
-        existingDisplayName = displayName || data.displayName || existingDisplayName;
-    } else if (existingUid && existingUid !== normalizedEmail) {
-        const legacyEmailRef = doc(db, 'organizations', orgId, 'members', normalizedEmail);
-        const legacySnap = await getDoc(legacyEmailRef);
-        if (legacySnap.exists()) {
-            const data = legacySnap.data();
-            currentComptaAccess = { ...(data.comptaAccess || {}) };
-            existingOrgRole = data.role || OrgRole.MEMBER;
-            existingDisplayName = displayName || data.displayName || existingDisplayName;
-            try {
-                await deleteDoc(legacyEmailRef);
-            } catch (e) {
-                // ignore
+    if (!existingUid) {
+        try {
+            const orgMembers = await listOrganizationMembers(orgId);
+            const matched = orgMembers.find(
+                m => (m.email || '').trim().toLowerCase() === normalizedEmail && (m.uid || m.id)
+            );
+            if (matched) {
+                const candidateUid = matched.uid || matched.id;
+                if (candidateUid && !candidateUid.includes('@')) {
+                    existingUid = candidateUid;
+                }
             }
+        } catch {
+            // Ignorer
         }
     }
 
-    if (comptaRole === 'none') {
-        delete currentComptaAccess[comptaId];
-    } else {
-        currentComptaAccess[comptaId] = comptaRole;
-    }
-
-    await setDoc(memberRef, {
-        email: normalizedEmail,
-        uid: existingUid || null,
-        role: existingOrgRole,
-        status: 'approved',
-        joinedAt: existingMemberSnap.exists() ? (existingMemberSnap.data().joinedAt || Date.now()) : Date.now(),
-        displayName: existingDisplayName,
-        comptaAccess: currentComptaAccess
-    }, { merge: true });
-    await updateDoc(memberRef, { comptaAccess: currentComptaAccess });
-
+    // 1. Écrire d'abord dans comptabilites/{comptaId}/members/{uid} (autorisé aux Caissiers/Comptables)
+    let savedInComptaSubcollection = false;
     if (existingUid) {
         const subMemberRef = doc(db, 'organizations', orgId, 'comptabilites', comptaId, 'members', existingUid);
         if (comptaRole !== 'none') {
@@ -1220,6 +1213,64 @@ export const setSingleComptaMemberAccess = async (
                 // ignore
             }
         }
+        savedInComptaSubcollection = true;
+    }
+
+    // 2. Synchroniser organizations/{orgId}/members/{memberDocId} (réservé aux Admins d'organisation)
+    const memberDocId = existingUid || normalizedEmail;
+    const memberRef = doc(db, 'organizations', orgId, 'members', memberDocId);
+    try {
+        const existingMemberSnap = await getDoc(memberRef);
+
+        let currentComptaAccess: Record<string, ComptaRole> = {};
+        let existingOrgRole: OrgRole = OrgRole.MEMBER;
+        let existingDisplayName = displayName || normalizedEmail.split('@')[0];
+
+        if (existingMemberSnap.exists()) {
+            const data = existingMemberSnap.data();
+            currentComptaAccess = { ...(data.comptaAccess || {}) };
+            existingOrgRole = data.role || OrgRole.MEMBER;
+            existingDisplayName = displayName || data.displayName || existingDisplayName;
+        } else if (existingUid && existingUid !== normalizedEmail) {
+            const legacyEmailRef = doc(db, 'organizations', orgId, 'members', normalizedEmail);
+            const legacySnap = await getDoc(legacyEmailRef);
+            if (legacySnap.exists()) {
+                const data = legacySnap.data();
+                currentComptaAccess = { ...(data.comptaAccess || {}) };
+                existingOrgRole = data.role || OrgRole.MEMBER;
+                existingDisplayName = displayName || data.displayName || existingDisplayName;
+                try {
+                    await deleteDoc(legacyEmailRef);
+                } catch (e) {
+                    // ignore
+                }
+            }
+        }
+
+        if (comptaRole === 'none') {
+            delete currentComptaAccess[comptaId];
+        } else {
+            currentComptaAccess[comptaId] = comptaRole;
+        }
+
+        await setDoc(memberRef, {
+            email: normalizedEmail,
+            uid: existingUid || null,
+            role: existingOrgRole,
+            status: 'approved',
+            joinedAt: existingMemberSnap.exists() ? (existingMemberSnap.data().joinedAt || Date.now()) : Date.now(),
+            displayName: existingDisplayName,
+            comptaAccess: currentComptaAccess
+        }, { merge: true });
+        await updateDoc(memberRef, { comptaAccess: currentComptaAccess });
+    } catch (orgMemErr) {
+        if (!savedInComptaSubcollection) {
+            throw new Error(
+                "Cet utilisateur doit d'abord être inscrit dans l'association (sélectionnez-le dans la liste des inscrits ou demandez à un administrateur)."
+            );
+        }
+        // Pour un caissier non-admin, l'accès est déjà enregistré dans comptabilites/{comptaId}/members/{uid}
+        console.warn("Sync org member doc skipped (non-admin caissier):", orgMemErr);
     }
 
     // Auto-approve any pending invitation for this user

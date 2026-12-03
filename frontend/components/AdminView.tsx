@@ -12,6 +12,7 @@ import {
     setMemberComptaAccess,
     setSingleComptaMemberAccess,
     listOrganizationMembers,
+    listComptaMembers,
     removeOrganizationMember,
     parseComptaDisplay
 } from '../services/organizationService';
@@ -124,14 +125,44 @@ export const AdminView: React.FC<AdminViewProps> = ({
         if (!activeOrg) return;
         setLoading(true);
         try {
-            const [cList, iList, mList, uList] = await Promise.all([
-                listComptabilites(activeOrg.id),
-                listInvitations(activeOrg.id),
-                listOrganizationMembers(activeOrg.id),
-                listAllRegisteredUsers(activeOrg.id, activeOrg.name)
+            const [cList, iList, mList, uList, directComptaMembers] = await Promise.all([
+                listComptabilites(activeOrg.id).catch(() => []),
+                isOrgAdmin ? listInvitations(activeOrg.id).catch(() => []) : Promise.resolve([]),
+                listOrganizationMembers(activeOrg.id).catch(() => []),
+                isOrgAdmin ? listAllRegisteredUsers(activeOrg.id, activeOrg.name).catch(() => []) : Promise.resolve([]),
+                selectedCompta ? listComptaMembers(activeOrg.id, selectedCompta.id).catch(() => []) : Promise.resolve([])
             ]);
             setComptas(cList);
             setInvitations(iList);
+
+            // Fusionner les rôles directs de comptabilites/{comptaId}/members dans mList
+            // (indispensable quand un caissier/comptable non-admin gère les accès de sa comptabilité)
+            if (selectedCompta && directComptaMembers.length > 0) {
+                for (const dm of directComptaMembers) {
+                    const existing = mList.find(
+                        m =>
+                            (dm.uid && (m.uid === dm.uid || m.id === dm.uid)) ||
+                            (dm.email && (m.email || '').trim().toLowerCase() === dm.email)
+                    );
+                    if (existing) {
+                        existing.comptaAccess = {
+                            ...(existing.comptaAccess || {}),
+                            [selectedCompta.id]: dm.role
+                        };
+                    } else if (dm.email || dm.uid) {
+                        mList.push({
+                            id: dm.uid,
+                            uid: dm.uid,
+                            email: dm.email || '',
+                            displayName: dm.email ? dm.email.split('@')[0] : dm.uid,
+                            role: OrgRole.MEMBER,
+                            status: 'approved',
+                            joinedAt: Date.now(),
+                            comptaAccess: { [selectedCompta.id]: dm.role }
+                        });
+                    }
+                }
+            }
 
             const combinedUsers = [...uList];
             for (const m of mList) {
@@ -146,7 +177,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
             // S'assurer qu'il y a toujours au moins 1 administrateur dans l'organisation (jamais 0)
             const hasExplicitAdmin = mList.some(m => m.role === OrgRole.ADMIN && m.status !== 'rejected');
-            if (!hasExplicitAdmin) {
+            if (isOrgAdmin && !hasExplicitAdmin) {
                 const fallbackAdminUser =
                     combinedUsers.find(
                         u =>
@@ -362,9 +393,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
             await fetchData();
             onChanged?.();
             alert(`Accès mis à jour pour la comptabilité "${selectedCompta.name}" !`);
-        } catch (error) {
+        } catch (error: any) {
             console.error("Failed to save single compta member access:", error);
-            alert("Erreur lors de l'enregistrement de l'accès.");
+            alert(error?.message || "Erreur lors de l'enregistrement de l'accès.");
         } finally {
             setIsSavingMember(false);
         }
@@ -462,9 +493,36 @@ export const AdminView: React.FC<AdminViewProps> = ({
         try {
             const code = await generateInviteLink(activeOrg.id, false);
             const link = `${window.location.origin}/?org=${activeOrg.id}&code=${code}`;
-            await navigator.clipboard.writeText(link);
-            setCopiedLink(true);
-            setTimeout(() => setCopiedLink(false), 3000);
+            let copied = false;
+            try {
+                if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                    await navigator.clipboard.writeText(link);
+                    copied = true;
+                }
+            } catch {
+                // iOS Safari bloque parfois clipboard.writeText après un await
+            }
+            if (!copied) {
+                try {
+                    const ta = document.createElement('textarea');
+                    ta.value = link;
+                    ta.setAttribute('readonly', '');
+                    ta.style.position = 'fixed';
+                    ta.style.opacity = '0';
+                    document.body.appendChild(ta);
+                    ta.select();
+                    copied = document.execCommand('copy');
+                    document.body.removeChild(ta);
+                } catch {
+                    copied = false;
+                }
+            }
+            if (copied) {
+                setCopiedLink(true);
+                setTimeout(() => setCopiedLink(false), 3000);
+            } else {
+                window.prompt("Copiez ce lien d'inscription :", link);
+            }
         } catch (e) {
             console.error(e);
             alert("Erreur lors de la copie du lien d'inscription.");
