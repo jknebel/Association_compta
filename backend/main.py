@@ -36,9 +36,26 @@ from prompt_and_error_security import (
     sanitize_chat_history,
     build_safe_500_detail,
 )
+try:
+    from ai_observability import (
+        build_langsmith_callbacks,
+        build_runnable_config,
+        configure_langsmith_safely,
+        emit_ai_metric,
+        extract_token_usage,
+    )
+except ImportError:
+    from backend.ai_observability import (
+        build_langsmith_callbacks,
+        build_runnable_config,
+        configure_langsmith_safely,
+        emit_ai_metric,
+        extract_token_usage,
+    )
 
 # --- CONFIGURATION ---
 load_dotenv()
+configure_langsmith_safely()
 
 # 1. Initialize Firebase Admin
 # In production (Cloud Run/Heroku), use env vars or service account JSON.
@@ -210,6 +227,9 @@ def create_llm(model_name: str, temperature: float = 0):
     # Only use Vertex AI if explicitly requested AND a project is configured
     use_vertex = (use_vertex_env.lower() in ("true", "1", "yes")) if use_vertex_env is not None else bool(project_id)
 
+    callbacks = build_langsmith_callbacks()
+    cb_kwargs = {"callbacks": callbacks} if callbacks else {}
+
     if use_vertex and project_id:
         return ChatGoogleGenerativeAI(
             model=model_name,
@@ -217,6 +237,7 @@ def create_llm(model_name: str, temperature: float = 0):
             vertexai=True,
             project=project_id,
             location=location,
+            **cb_kwargs,
         )
 
     api_key = os.getenv("GOOGLE_API_KEY")
@@ -226,6 +247,7 @@ def create_llm(model_name: str, temperature: float = 0):
         model=model_name,
         temperature=temperature,
         google_api_key=api_key,
+        **cb_kwargs,
     )
 
 def get_llm():
@@ -1401,12 +1423,24 @@ async def process_statement(
             global_context=context or ""
         )
         
-        output = await compiled_app.ainvoke(initial_state)
+        _t0 = _time.monotonic()
+        _graph_cfg = build_runnable_config("process-bank-statement", tags=["langgraph", "statement"])
+        output = (
+            await compiled_app.ainvoke(initial_state, config=_graph_cfg)
+            if _graph_cfg.get("callbacks")
+            else await compiled_app.ainvoke(initial_state)
+        )
         
         # DEBUG: Log simplifiedDescription presence before returning
         txns_out = output["extracted_transactions"]
         simplified_count = sum(1 for t in txns_out if getattr(t, 'simplifiedDescription', None))
         print(f"[ENDPOINT] Returning {len(txns_out)} transactions, {simplified_count} with simplifiedDescription")
+        emit_ai_metric(
+            endpoint="/process-bank-statement",
+            duration_ms=(_time.monotonic() - _t0) * 1000.0,
+            model=os.getenv("GEMINI_PRO_MODEL", "gemini-3.1-pro-preview"),
+            extra={"tx_count": len(txns_out), "page_count": int(output.get("page_count") or 0)},
+        )
         
         return {
             "transactions": txns_out,
@@ -1485,7 +1519,14 @@ async def process_receipt(
             ]
         )
         
+        _t0 = _time.monotonic()
         extraction = structured_llm.invoke([message])
+        emit_ai_metric(
+            endpoint="/process-receipt",
+            duration_ms=(_time.monotonic() - _t0) * 1000.0,
+            model=os.getenv("GEMINI_FLASH_MODEL", "gemini-2.5-flash"),
+            extra={"has_amount": extraction.amount is not None},
+        )
         print(f"Receipt extracted (has_amount={extraction.amount is not None}, is_refund={getattr(extraction, 'isRefund', False)})")
         
         matched_id = None
@@ -1630,7 +1671,17 @@ async def analyze_receipt(request: AnalyzeReceiptRequest):
             ]
         )
         
+        _t0 = _time.monotonic()
         result = structured_llm.invoke([message])
+        emit_ai_metric(
+            endpoint="/analyze-receipt",
+            duration_ms=(_time.monotonic() - _t0) * 1000.0,
+            model=os.getenv("GEMINI_FLASH_MODEL", "gemini-2.5-flash"),
+            extra={
+                "has_amount": getattr(result, "amount", None) is not None,
+                "has_date": getattr(result, "date", None) is not None,
+            },
+        )
         return result
     except PayloadTooLargeError as size_err:
         raise HTTPException(status_code=413, detail=str(size_err))
@@ -1678,6 +1729,9 @@ async def chat_agent(request: ChatRequest):
         model_name = os.getenv("GEMINI_PRO_MODEL", "gemini-3.1-pro-preview")
         if model_name == "gemini-3-pro-preview":
             model_name = "gemini-3.1-pro-preview"
+        _t0 = _time.monotonic()
+        _fallback_used = False
+        _used_model = model_name
         try:
             llm = create_llm(model_name=model_name, temperature=0.7)
             response = llm.invoke(messages)
@@ -1686,10 +1740,21 @@ async def chat_agent(request: ChatRequest):
                 raise ValueError("Empty response from Pro LLM")
         except Exception as e_pro:
             print(f"Chat Pro LLM fallback to Flash ({e_pro})")
+            _fallback_used = True
+            _used_model = os.getenv("GEMINI_FLASH_MODEL", "gemini-2.5-flash")
             flash_llm = get_llm()
             response = flash_llm.invoke(messages)
             text_out = extract_llm_text(response)
-        
+
+        _usage = extract_token_usage(response)
+        emit_ai_metric(
+            endpoint="/chat",
+            duration_ms=(_time.monotonic() - _t0) * 1000.0,
+            model=_used_model,
+            fallback_used=_fallback_used,
+            input_tokens=_usage["input_tokens"],
+            output_tokens=_usage["output_tokens"],
+        )
         return ChatResponse(response=text_out)
     except HTTPException:
         raise
@@ -1775,9 +1840,16 @@ async def suggest_category(request: SuggestCategoryRequest):
         Return a strict JSON object: {{ "accountId": "ID_OR_NULL", "memberName": "EXTRACTED_NAME_OR_NULL" }}
         """
         
+        _t0 = _time.monotonic()
         flash_llm = get_llm()
         structured_llm = flash_llm.with_structured_output(SuggestCategoryResponse)
         result = structured_llm.invoke(prompt)
+        emit_ai_metric(
+            endpoint="/suggest-category",
+            duration_ms=(_time.monotonic() - _t0) * 1000.0,
+            model=os.getenv("GEMINI_FLASH_MODEL", "gemini-2.5-flash"),
+            extra={"matched": result.accountId is not None},
+        )
         
         print("--- [Agent: SUGGEST_CATEGORY][OUTPUT_START] ---")
         print(f"Suggested accountId present: {result.accountId is not None}, memberName present: {result.memberName is not None}")
@@ -1841,6 +1913,9 @@ async def audit_ledger_endpoint(request: AuditRequest):
         Le ton doit être formel, précis et rassurant. Fais une mise en page propre avec des titres.
         """
         
+        _t0 = _time.monotonic()
+        _fallback_used = False
+        _used_model = os.getenv("GEMINI_PRO_MODEL", "gemini-3.1-pro-preview")
         try:
             pro_llm = get_pro_llm()
             response = pro_llm.invoke(prompt)
@@ -1849,10 +1924,22 @@ async def audit_ledger_endpoint(request: AuditRequest):
                 raise ValueError("Empty report from Pro LLM")
         except Exception as e_pro:
             print(f"Audit Pro LLM failed ({e_pro}), falling back to Flash LLM...")
+            _fallback_used = True
+            _used_model = os.getenv("GEMINI_FLASH_MODEL", "gemini-2.5-flash")
             flash_llm = get_llm()
             response = flash_llm.invoke(prompt)
             report_text = extract_llm_text(response)
-        
+
+        _usage = extract_token_usage(response)
+        emit_ai_metric(
+            endpoint="/audit",
+            duration_ms=(_time.monotonic() - _t0) * 1000.0,
+            model=_used_model,
+            fallback_used=_fallback_used,
+            input_tokens=_usage["input_tokens"],
+            output_tokens=_usage["output_tokens"],
+            extra={"tx_count": len(request.transactions)},
+        )
         return {"report": report_text}
     
     except HTTPException:
